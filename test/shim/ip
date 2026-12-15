@@ -1,0 +1,26 @@
+#!/bin/bash
+# test shim: this kernel has no ip_gre, so "ip tunnel" is emulated on top of a pre-made veth "wire"
+REAL=/usr/bin/ip
+S=${SHIM_STATE:?}
+hidden() { [[ " ${SHIM_WIRES} " == *" $1 "* ]] && [ ! -f "$S/$1" ]; }
+args="$*"
+case "$args" in
+  "tunnel add "*)
+    n=$3; shift 3
+    mode=""; local=""; remote=""; ttl=""
+    while [ $# -gt 0 ]; do case $1 in mode) mode=$2;; local) local=$2;; remote=) ;; remote) remote=$2;; ttl) ttl=$2;; esac; shift 2; done
+    [ "$mode" = gre ] || exit 1
+    [[ " ${SHIM_WIRES} " == *" $n "* ]] || { echo "shim: no wire for $n" >&2; exit 1; }
+    [ -f "$S/$n" ] && { echo "RTNETLINK answers: File exists" >&2; exit 1; }
+    echo "$n: gre/ip remote $remote local $local ttl $ttl" >"$S/$n"
+    exit 0 ;;
+  "tunnel del "*|"link delete "*)
+    n=$3
+    if [ -f "$S/$n" ]; then rm -f "$S/$n"; $REAL addr flush dev "$n" 2>/dev/null; $REAL link set "$n" down; exit 0; fi
+    hidden "$n" && exit 1 ;;
+  "link show "*|"-o link show "*|"-o tunnel show "*|"tunnel show "*)
+    n=ZZ; for w in $args; do n=$w; done
+    if hidden "$n"; then echo "Device \"$n\" does not exist." >&2; exit 1; fi
+    if [[ "$args" == *"tunnel show"* ]]; then cat "$S/$n" 2>/dev/null; exit 0; fi ;;
+esac
+exec $REAL "$@"
