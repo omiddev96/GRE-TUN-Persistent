@@ -88,6 +88,30 @@ ip -n gtB link set gre1 up
 ctl A watch >/dev/null 2>&1
 t "link restored, tunnel works again" pingA 10.10.10.2
 
+echo "== 4b. ICMP dropped inside the tunnel, TCP works: no false rebuild"
+ip netns exec gtB iptables -I INPUT -i gre1 -p icmp -j DROP
+ip netns exec gtB python3 -c "import socket,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('10.10.10.2',22)); s.listen(5)
+while True:
+  c,_=s.accept(); c.sendall(b'SSH-2.0-test\\r\\n'); c.close()" &
+LPID=$!; sleep 1
+t "ICMP really blocked" bash -c "! ip netns exec gtA ping -n -c 1 -W 1 10.10.10.2 >/dev/null 2>&1"
+for i in 1 2 3 4; do ctl A watch >>"$T/tcp.log" 2>&1; done
+t "watchdog never rebuilds when TCP:22 answers" bash -c "! grep -q 'recreating' $T/tcp.log"
+run A bash "$SCRIPT" status >"$T/st.log" 2>&1
+t "status reports UP via TCP:22" grep -q 'answers via TCP:22; ICMP blocked on path' "$T/st.log"
+kill $LPID 2>/dev/null; wait $LPID 2>/dev/null
+
+echo "== 4c. ICMP and TCP unanswered, but RX traffic flows: no rebuild"
+: >"$T/rx.log"
+for i in 1 2 3 4; do
+  ip netns exec gtB ping -n -c 3 -i 0.2 10.10.10.1 >/dev/null 2>&1
+  ctl A watch >>"$T/rx.log" 2>&1
+done
+t "watchdog keeps tunnel while RX packets increase" bash -c "! grep -Eq 'recreating|not answering' $T/rx.log"
+ip netns exec gtB iptables -D INPUT -i gre1 -p icmp -j DROP
+t "ICMP works again" pingA 10.10.10.2
+
 echo "== 5. input validation"
 for bad in "--remote 999.1.1.1" "--remote 10.200.0.2 --mtu 99999" "--remote 10.200.0.2 --name gre0" "--remote 10.200.0.2 --local-gre 10.10.10.1 --remote-gre 10.10.11.2"; do
   run A bash "$SCRIPT" install --role iran --local 10.200.0.1 --yes $bad >/dev/null 2>&1
