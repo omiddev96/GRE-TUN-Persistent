@@ -74,7 +74,7 @@ detect_src() { # local source address the kernel would use to reach $1
 conf_read() {
   local f="$CONF_DIR/$1.conf" k v
   C_ROLE="" C_LOCAL="" C_AUTO=0 C_REMOTE="" C_LGRE="" C_RGRE=""
-  C_MTU="$DEF_MTU" C_TTL="$DEF_TTL" C_WD=1
+  C_MTU="$DEF_MTU" C_TTL="$DEF_TTL" C_WD=1 C_PROBE=""
   is_valid_name "$1" || { log "invalid tunnel name: $1"; return 1; }
   [ -r "$f" ] || { log "config not found: $f"; return 1; }
   while IFS='=' read -r k v; do
@@ -90,6 +90,7 @@ conf_read() {
       MTU) C_MTU=$v ;;
       TTL) C_TTL=$v ;;
       WATCHDOG) C_WD=$v ;;
+      PROBE_PORT) C_PROBE=$v ;;
       *) ;;
     esac
   done <"$f"
@@ -97,7 +98,7 @@ conf_read() {
   is_usable_ip "$C_LOCAL" && is_usable_ip "$C_REMOTE" && is_ipv4 "${C_LGRE%/*}" \
     && [[ $C_LGRE =~ /[0-9]{1,2}$ ]] && is_ipv4 "$C_RGRE" \
     && [[ $C_MTU =~ ^[0-9]{3,4}$ ]] && [[ $C_TTL =~ ^[0-9]{1,3}$ ]] \
-    && [[ $C_AUTO =~ ^[01]$ ]] && [[ $C_WD =~ ^[01]$ ]] || {
+    && [[ $C_AUTO =~ ^[01]$ ]] && [[ $C_WD =~ ^[01]$ ]] && [[ $C_PROBE =~ ^[0-9]{0,5}$ ]] || {
     log "config $f is invalid"
     return 1
   }
@@ -195,6 +196,34 @@ tunnel_down() {
 }
 
 # One watchdog pass for one tunnel.
+# Is the far end of the tunnel reachable? Many Iran<->Foreign paths drop ICMP
+# inside GRE while TCP works, so ICMP alone is not trusted.
+# Usage: tunnel_probe <inner_ip> [probe_port]. Sets PROBE_METHOD (icmp | tcp:PORT).
+tunnel_probe() {
+  local ip=$1 want=${2:-} p
+  PROBE_METHOD=""
+  if ping -n -c 2 -W 2 "$ip" >/dev/null 2>&1; then PROBE_METHOD=icmp; return 0; fi
+  for p in $want 22 443 80; do
+    if timeout 2 bash -c "exec 3<>/dev/tcp/$ip/$p" >/dev/null 2>&1; then
+      PROBE_METHOD="tcp:$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+rx_packets() { cat "/sys/class/net/$1/statistics/rx_packets" 2>/dev/null || echo 0; }
+
+# rx_active <name>: 0 if the interface received packets since the last call
+# (state kept in $STATE_DIR/<name>.rx). The first call only records a baseline.
+rx_active() {
+  local n=$1 f="$STATE_DIR/$1.rx" now old
+  now=$(rx_packets "$n")
+  old=$(cat "$f" 2>/dev/null || echo "")
+  echo "$now" >"$f" 2>/dev/null || true
+  [[ $old =~ ^[0-9]+$ ]] && ((now > old))
+}
+
 watch_one() {
   local n=$1 st cur want_lip fails_file fails
   conf_read "$n" || return 1
@@ -232,7 +261,12 @@ watch_one() {
     tunnel_up "$n"
     return $?
   fi
-  if ping -n -c 2 -W 2 "$C_RGRE" >/dev/null 2>&1; then
+  if tunnel_probe "$C_RGRE" "$C_PROBE"; then
+    rx_active "$n" || true
+    rm -f "$fails_file"
+    return 0
+  fi
+  if rx_active "$n"; then # probes unanswered but traffic still flows: keep it
     rm -f "$fails_file"
     return 0
   fi
@@ -246,7 +280,7 @@ watch_one() {
     return $?
   fi
   echo "$fails" >"$fails_file" 2>/dev/null || true
-  log "$n: $C_RGRE not answering ($fails/$FAIL_LIMIT)"
+  log "$n: $C_RGRE not answering to ICMP/TCP and no RX traffic ($fails/$FAIL_LIMIT)"
   return 0
 }
 
@@ -281,7 +315,7 @@ ctl_main() {
 # Functions that get copied into gretun-ctl
 RUNTIME_FUNCS=(log is_ipv4 is_usable_ip is_valid_name have_systemd detect_src conf_read
   list_tunnels remote_used_by_other fw_add fw_del iface_exists iface_delete
-  tunnel_up tunnel_down watch_one ctl_main)
+  tunnel_up tunnel_down tunnel_probe rx_packets rx_active watch_one ctl_main)
 
 # =============================================================================
 #  INSTALLER / MENU PART
@@ -623,20 +657,37 @@ setup_tunnel() {
     "$CTL_BIN" up "$NAME"
   fi
   echo
-  check_inner "$NAME" 8
+  check_inner "$NAME" 3
   echo
   say "Now run the same script on the OTHER server and choose the opposite role."
+}
+
+probe_msg() { # human-readable result of tunnel_probe
+  case $PROBE_METHOD in
+    icmp) echo "$C_RGRE answers via ICMP" ;;
+    tcp:*) echo "$C_RGRE answers via TCP:${PROBE_METHOD#tcp:}; ICMP blocked on path" ;;
+    *) echo "RX traffic active; ICMP/TCP probe unanswered" ;;
+  esac
+}
+
+# inner_check <name>: probe, then fall back to RX activity over ~3 seconds
+inner_check() {
+  local n=$1 a b
+  if tunnel_probe "$C_RGRE" "$C_PROBE"; then return 0; fi
+  PROBE_METHOD=""
+  a=$(rx_packets "$n"); sleep 3; b=$(rx_packets "$n")
+  ((b > a)) && { PROBE_METHOD=rx; return 0; }
+  return 1
 }
 
 check_inner() { # check_inner name tries
   local n=$1 tries=$2 i
   conf_read "$n" || return 1
   for ((i = 0; i < tries; i++)); do
-    if ping -n -c 1 -W 1 "$C_RGRE" >/dev/null 2>&1; then
-      ok "Tunnel is UP ($C_RGRE answers)"
+    if inner_check "$n"; then
+      ok "Tunnel is UP ($(probe_msg))"
       return 0
     fi
-    sleep 1
   done
   warn "Tunnel is DOWN - $C_RGRE does not answer yet. If the other server is not configured yet, that is normal."
   return 1
@@ -679,8 +730,8 @@ status_one() {
   fi
   if ping -n -c 1 -W 2 "$C_REMOTE" >/dev/null 2>&1; then ok "Remote public IP $C_REMOTE reachable."
   else warn "Remote public IP $C_REMOTE not answering to ping (may just block ICMP)."; fi
-  if ping -n -c 3 -W 2 "$C_RGRE" >/dev/null 2>&1; then ok "Inner tunnel UP ($C_RGRE)"
-  else err "Inner tunnel DOWN ($C_RGRE)"; fi
+  if inner_check "$n"; then ok "Inner tunnel UP ($(probe_msg))"
+  else err "Inner tunnel DOWN ($C_RGRE: no ICMP, no TCP, no RX traffic)"; fi
   if command -v iptables >/dev/null 2>&1; then
     if iptables -w -C INPUT -p gre -s "$C_REMOTE" -j ACCEPT 2>/dev/null && iptables -w -C OUTPUT -p gre -d "$C_REMOTE" -j ACCEPT 2>/dev/null; then
       ok "Firewall GRE rules present."
@@ -708,7 +759,7 @@ restart_tunnel() {
   ensure_root
   [ -x "$CTL_BIN" ] || { err "gretun is not installed."; return 1; }
   if have_systemd; then systemctl restart "gretun@$n.service"; else "$CTL_BIN" up "$n"; fi || return 1
-  check_inner "$n" 8
+  check_inner "$n" 3
 }
 
 # ----- remove / uninstall ----------------------------------------------------

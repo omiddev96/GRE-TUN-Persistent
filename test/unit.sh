@@ -54,6 +54,19 @@ t "interactive rejects a colliding /30" grep -q 'already used by another tunnel'
 t "rejected tunnel not written" test ! -e "$D/gre3.conf"
 t "interactive output is plain ASCII" bash -c '! grep -qP "[^\x00-\x7F]" <<<"$1"' _ "$out"
 
+echo "== health probe fallbacks"
+probe() { GRETUN_SOURCED=1 GRETUN_STATE_DIR="$T/run" bash -c "source '$SCRIPT'; mkdir -p \$STATE_DIR; $1"; }
+t "ICMP ok -> method icmp" probe 'ping() { return 0; }; tunnel_probe 10.9.9.9 && [ "$PROBE_METHOD" = icmp ]'
+python3 -c "import socket,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',47999)); s.listen(5); time.sleep(8)" &
+LPID=$!; sleep 1
+t "ICMP blocked, TCP PROBE_PORT open -> tcp:47999" probe 'ping() { return 1; }; tunnel_probe 127.0.0.1 47999 && [ "$PROBE_METHOD" = tcp:47999 ]'
+kill $LPID 2>/dev/null
+t "ICMP and TCP fail -> probe fails" probe 'ping() { return 1; }; timeout() { return 1; }; ! tunnel_probe 10.9.9.9'
+t "RX baseline then increase -> active" probe 'c=100; rx_packets() { echo $c; }; ! rx_active x && c=150 && rx_active x'
+t "RX unchanged -> not active" probe 'rx_packets() { echo 7; }; rx_active y; ! rx_active y'
+t "probe functions shipped in gretun-ctl" bash -c "grep -q 'tunnel_probe rx_packets rx_active' '$SCRIPT'"
+
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]
