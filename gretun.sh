@@ -292,23 +292,20 @@ if [ -t 1 ]; then
   C_BOLD=$'\e[1m'; C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_OFF=$'\e[0m'
 fi
 
-say() { # say "English" "فارسی"
-  echo "$1"
-  [ -n "${2:-}" ] && echo "$2"
-  return 0
-}
-ok() { echo "${C_GREEN}[OK]${C_OFF} $1"; [ -n "${2:-}" ] && echo "     $2"; return 0; }
-warn() { echo "${C_YELLOW}[!]${C_OFF} $1"; [ -n "${2:-}" ] && echo "    $2"; return 0; }
-err() { echo "${C_RED}[X]${C_OFF} $1" >&2; [ -n "${2:-}" ] && echo "    $2" >&2; return 0; }
+say() { echo "$*"; return 0; }
+info() { echo "[INFO] $*"; return 0; }
+ok() { echo "${C_GREEN}[OK]${C_OFF} $*"; return 0; }
+warn() { echo "${C_YELLOW}[WARN]${C_OFF} $*"; return 0; }
+err() { echo "${C_RED}[FAIL]${C_OFF} $*" >&2; return 0; }
 
 ensure_root() {
   if [ "$(id -u)" -ne 0 ]; then
-    err "This script must be run as root (use sudo)." "این اسکریپت باید با کاربر root اجرا شود (از sudo استفاده کنید)."
+    err "This script must be run as root (use sudo)."
     exit 1
   fi
 }
 
-pause() { read -r -p "Press Enter to continue... / برای ادامه Enter بزنید... " _ || true; }
+pause() { read -r -p "Press Enter to continue... " _ || true; }
 
 # ----- validators used by prompts -------------------------------------------
 v_ip() { is_usable_ip "$1"; }
@@ -325,20 +322,19 @@ same_slash30() {
   (((a >> 2) == (b >> 2))) && (((a & 3) == 1 || (a & 3) == 2)) && (((b & 3) == 1 || (b & 3) == 2)) && ((a != b))
 }
 
-# ask VAR "English" "Persian" default validator
+# ask VAR "Prompt" default validator
 # If $VAR is already set (CLI flag) it is validated and used without prompting.
 ask() {
-  local var=$1 en=$2 fa=$3 def=$4 val=$5 ans
+  local var=$1 prompt=$2 def=$3 val=$4 ans
   ans=${!var:-}
   if [ -n "$ans" ]; then
     if "$val" "$ans"; then return 0; fi
-    err "Invalid value for $var: $ans" "مقدار $var نامعتبر است."
+    err "Invalid value for $var: $ans"
     exit 1
   fi
   while true; do
     echo
-    echo "$en"
-    echo "$fa"
+    echo "$prompt"
     if [ -n "$def" ]; then
       read -r -p "[$def] > " ans || exit 1
       ans=${ans:-$def}
@@ -349,16 +345,15 @@ ask() {
       printf -v "$var" '%s' "$ans"
       return 0
     fi
-    err "Invalid value, try again." "مقدار نامعتبر است، دوباره وارد کنید."
+    err "Invalid value, try again."
   done
 }
 
-ask_yn() { # ask_yn "English" "Persian" default(y|n)  -> returns 0 for yes
-  local en=$1 fa=$2 def=$3 ans
+ask_yn() { # ask_yn "Question" default(y|n)  -> returns 0 for yes
+  local q=$1 def=$2 ans
   if [ -n "${ASSUME_YES:-}" ]; then return 0; fi
   echo
-  echo "$en"
-  echo "$fa"
+  echo "$q"
   while true; do
     read -r -p "[y/n, default $def] > " ans || exit 1
     ans=${ans:-$def}
@@ -377,7 +372,7 @@ install_deps() {
   command -v iptables >/dev/null 2>&1 || missing+=(iptables)
   command -v ping >/dev/null 2>&1 || missing+=(iputils)
   [ ${#missing[@]} -eq 0 ] && return 0
-  say "Installing missing packages: ${missing[*]}" "نصب بسته‌های لازم: ${missing[*]}"
+  say "Installing missing packages: ${missing[*]}"
   if command -v apt-get >/dev/null 2>&1; then
     local apt=()
     for pk in "${missing[@]}"; do [ "$pk" = iputils ] && apt+=(iputils-ping) || apt+=("$pk"); done
@@ -391,7 +386,7 @@ install_deps() {
     for pk in "${missing[@]}"; do [ "$pk" = iproute2 ] && rpm+=(iproute) || rpm+=("$pk"); done
     yum install -y "${rpm[@]}"
   else
-    err "Unsupported package manager. Please install: ${missing[*]}" "مدیر بسته پشتیبانی نمی‌شود. این‌ها را دستی نصب کنید: ${missing[*]}"
+    err "Unsupported package manager. Please install: ${missing[*]}"
     return 1
   fi
 }
@@ -465,14 +460,12 @@ install_files() {
 handle_legacy() {
   local legacy=/etc/systemd/system/gre-tunnel.service
   [ -f "$legacy" ] || return 0
-  warn "Found the old service from the original script (gre-tunnel.service)." \
-    "سرویس قدیمی اسکریپت اصلی (gre-tunnel.service) پیدا شد."
-  if ask_yn "Disable and remove it so it does not fight with this one? (its config /etc/gre-tunnel.conf is kept)" \
-    "غیرفعال و حذفش کنم تا با این سرویس تداخل نکند؟ (فایل تنظیمات قدیمی نگه داشته می‌شود)" y; then
+  warn "Found the old service from the original script (gre-tunnel.service)."
+  if ask_yn "Disable and remove it so it does not fight with this one? (its config /etc/gre-tunnel.conf is kept)" y; then
     have_systemd && systemctl disable --now gre-tunnel.service >/dev/null 2>&1
     rm -f "$legacy" /usr/local/bin/gre.sh
     have_systemd && systemctl daemon-reload
-    ok "Old service removed." "سرویس قدیمی حذف شد."
+    ok "Old service removed."
   fi
 }
 
@@ -495,55 +488,100 @@ EOF
   ) && mv -f "$f.tmp" "$f" && chmod 600 "$f"
 }
 
+# ----- multi-tunnel helpers --------------------------------------------------
+# One server can hold many tunnels (1 Iran <-> many Foreign, or many Iran <-> 1
+# Foreign). Each tunnel needs its own interface name and its own /30 block.
+
+int2ip() { echo "$((($1 >> 24) & 255)).$((($1 >> 16) & 255)).$((($1 >> 8) & 255)).$(($1 & 255))"; }
+
+next_free_name() { # first greN (N>=1) without a config file
+  local i=1
+  while [ -e "$CONF_DIR/gre$i.conf" ]; do i=$((i + 1)); done
+  echo "gre$i"
+}
+
+used_blocks() { # prints the /30 block number (ip>>2) of every configured tunnel except $1
+  local skip=${1:-} n k v
+  for n in $(list_tunnels); do
+    [ "$n" = "$skip" ] && continue
+    while IFS='=' read -r k v; do
+      v=${v#\"}; v=${v%\"}; v=${v%/*}
+      case $k in LOCAL_GRE_IP | REMOTE_GRE_IP) is_ipv4 "$v" && echo $(($(ip2int "$v") >> 2)) ;; *) ;; esac
+    done <"$CONF_DIR/$n.conf"
+  done
+  return 0
+}
+
+next_free_pair() { # next_free_pair SKIP_NAME -> "host1 host2" of the first unused /30 from 10.10.10.0
+  local used b
+  used=" $(used_blocks "${1:-}" | sort -un | tr '\n' ' ') "
+  b=$(($(ip2int 10.10.10.0) >> 2))
+  while [[ $used == *" $b "* ]]; do b=$((b + 1)); done
+  echo "$(int2ip $(((b << 2) + 1))) $(int2ip $(((b << 2) + 2)))"
+}
+
+subnet_used_by_other() { # subnet_used_by_other NAME IP -> 0 if another tunnel uses that /30
+  local b
+  b=$(($(ip2int "$2") >> 2))
+  [[ " $(used_blocks "$1" | tr '\n' ' ') " == *" $b "* ]]
+}
+
 # ----- setup -----------------------------------------------------------------
 setup_tunnel() {
-  local detected def_l def_r lcidr
+  local detected def_l def_r lcidr pair
   ensure_root
   install_deps || return 1
 
   echo
-  echo "$C_BOLD=== Configure GRE tunnel / راه‌اندازی تانل GRE ===$C_OFF"
-  echo "1) Iran server      / سرور ایران"
-  echo "2) Foreign server   / سرور خارج"
-  ask ROLE "Select the role of THIS server [1-2]" "نقش همین سرور را انتخاب کنید [1-2]" "" v_role
+  echo "$C_BOLD=== Configure GRE tunnel ===$C_OFF"
+  echo "1) Iran server"
+  echo "2) Foreign server"
+  ask ROLE "Select the role of THIS server [1-2]" "" v_role
 
-  ask NAME "Tunnel interface name" "نام اینترفیس تانل" "gre1" v_name
+  if [ -n "$(list_tunnels)" ]; then
+    info "Existing tunnels: $(list_tunnels | tr '\n' ' ')"
+    info "Add one tunnel per remote server; each gets its own name and /30 block."
+  fi
+  ask NAME "Tunnel interface name" "$(next_free_name)" v_name
   if [ -f "$CONF_DIR/$NAME.conf" ]; then
-    warn "A tunnel named $NAME already exists." "یک تانل با نام $NAME از قبل وجود دارد."
-    ask_yn "Overwrite it?" "جایگزینش کنم؟" n || return 1
+    warn "A tunnel named $NAME already exists."
+    ask_yn "Overwrite it?" n || return 1
   fi
 
   detected=$(detect_src 1.1.1.1)
   LOCAL_AUTO=0
   if [ -z "${LOCAL_PUBLIC_IP:-}" ]; then
-    ask LOCAL_PUBLIC_IP "Public IPv4 of THIS server (auto-detected)" "آی‌پی پابلیک همین سرور (به‌صورت خودکار تشخیص داده شد)" "$detected" v_ip
+    ask LOCAL_PUBLIC_IP "Public IPv4 of THIS server (auto-detected)" "$detected" v_ip
     [ "$LOCAL_PUBLIC_IP" = "$detected" ] && LOCAL_AUTO=1
   else
-    ask LOCAL_PUBLIC_IP "" "" "" v_ip
+    ask LOCAL_PUBLIC_IP "" "" v_ip
     [ "${LOCAL_AUTO_REQ:-}" = 1 ] && LOCAL_AUTO=1
   fi
+  pair=$(next_free_pair "$NAME")
   if [ "$ROLE" = 1 ]; then
-    def_l=10.10.10.1; def_r=10.10.10.2
-    ask REMOTE_PUBLIC_IP "Public IPv4 of the FOREIGN server" "آی‌پی پابلیک سرور خارج" "" v_ip
+    def_l=${pair% *}; def_r=${pair#* }
+    ask REMOTE_PUBLIC_IP "Public IPv4 of the FOREIGN server" "" v_ip
   else
-    def_l=10.10.10.2; def_r=10.10.10.1
-    ask REMOTE_PUBLIC_IP "Public IPv4 of the IRAN server" "آی‌پی پابلیک سرور ایران" "" v_ip
+    def_l=${pair#* }; def_r=${pair% *}
+    ask REMOTE_PUBLIC_IP "Public IPv4 of the IRAN server" "" v_ip
   fi
   if [ "$LOCAL_PUBLIC_IP" = "$REMOTE_PUBLIC_IP" ]; then
-    err "Local and remote public IP are the same." "آی‌پی پابلیک دو سرور یکی است."
+    err "Local and remote public IP are the same."
     return 1
   fi
-  ask TUN_LOCAL "Private tunnel IP of THIS server (/30)" "آی‌پی خصوصی تانل برای همین سرور (/30)" "$def_l" v_ip
-  ask TUN_REMOTE "Private tunnel IP of the OTHER server" "آی‌پی خصوصی تانل برای سرور مقابل" "$def_r" v_ip
+  ask TUN_LOCAL "Private tunnel IP of THIS server (/30)" "$def_l" v_ip
+  ask TUN_REMOTE "Private tunnel IP of the OTHER server" "$def_r" v_ip
   if ! same_slash30 "$TUN_LOCAL" "$TUN_REMOTE"; then
-    err "The two private IPs must be the two hosts of one /30 block (e.g. 10.10.10.1 and 10.10.10.2)." \
-      "دو آی‌پی خصوصی باید دو هاست از یک بلوک /30 باشند (مثلاً 10.10.10.1 و 10.10.10.2)."
+    err "The two private IPs must be the two hosts of one /30 block (e.g. 10.10.10.1 and 10.10.10.2)."
     return 1
   fi
-  ask MTU "MTU of the tunnel (576-1500)" "مقدار MTU تانل (۵۷۶ تا ۱۵۰۰)" "$DEF_MTU" v_mtu
+  if subnet_used_by_other "$NAME" "$TUN_LOCAL"; then
+    err "The /30 block of $TUN_LOCAL is already used by another tunnel. Next free pair: $(next_free_pair "$NAME")"
+    return 1
+  fi
+  ask MTU "MTU of the tunnel (576-1500)" "$DEF_MTU" v_mtu
   if [ -z "${WATCHDOG:-}" ]; then
-    if ask_yn "Enable the watchdog (checks every 30s and rebuilds the tunnel if it is down)?" \
-      "واچ‌داگ فعال شود؟ (هر ۳۰ ثانیه چک می‌کند و اگر تانل قطع بود دوباره می‌سازد)" y; then WATCHDOG=1; else WATCHDOG=0; fi
+    if ask_yn "Enable the watchdog (checks every 30s and rebuilds the tunnel if it is down)?" y; then WATCHDOG=1; else WATCHDOG=0; fi
   fi
   LOCAL_GRE_IP="$TUN_LOCAL/30"
   REMOTE_GRE_IP="$TUN_REMOTE"
@@ -551,8 +589,8 @@ setup_tunnel() {
 
   echo
   echo "---------------------------------------------"
-  echo " Role / نقش          : $([ "$ROLE" = 1 ] && echo 'Iran / ایران' || echo 'Foreign / خارج')"
-  echo " Interface / اینترفیس : $NAME"
+  echo " Role                 : $([ "$ROLE" = 1 ] && echo 'Iran' || echo 'Foreign')"
+  echo " Interface            : $NAME"
   echo " Local public         : $LOCAL_PUBLIC_IP$([ "$LOCAL_AUTO" = 1 ] && echo ' (auto)')"
   echo " Remote public        : $REMOTE_PUBLIC_IP"
   echo " Tunnel IP (here)     : $lcidr"
@@ -560,36 +598,34 @@ setup_tunnel() {
   echo " MTU                  : $MTU"
   echo " Watchdog             : $([ "$WATCHDOG" = 1 ] && echo on || echo off)"
   echo "---------------------------------------------"
-  ask_yn "Continue?" "ادامه بدهم؟" y || { say "Cancelled." "لغو شد."; return 1; }
+  ask_yn "Continue?" y || { say "Cancelled."; return 1; }
 
   handle_legacy
   have_systemd && systemctl stop "gretun@$NAME.service" >/dev/null 2>&1
   install_files
-  write_conf || { err "Could not write config." "نوشتن فایل تنظیمات ناموفق بود."; return 1; }
-  ok "Config saved: $CONF_DIR/$NAME.conf" "تنظیمات ذخیره شد: $CONF_DIR/$NAME.conf"
+  write_conf || { err "Could not write config."; return 1; }
+  ok "Config saved: $CONF_DIR/$NAME.conf"
 
   if have_systemd; then
     systemctl enable "gretun@$NAME.service" >/dev/null 2>&1
     if ! systemctl restart "gretun@$NAME.service"; then
-      err "Service failed to start. See: journalctl -u gretun@$NAME" "سرویس بالا نیامد. لاگ: journalctl -u gretun@$NAME"
+      err "Service failed to start. See: journalctl -u gretun@$NAME"
       return 1
     fi
     if [ "$WATCHDOG" = 1 ]; then
       systemctl enable --now gretun-watchdog.timer >/dev/null 2>&1
-      ok "Boot service + watchdog enabled." "سرویس بوت و واچ‌داگ فعال شد."
+      ok "Boot service + watchdog enabled."
     else
-      ok "Boot service enabled (watchdog off)." "سرویس بوت فعال شد (واچ‌داگ خاموش)."
+      ok "Boot service enabled (watchdog off)."
     fi
   else
-    warn "systemd not found: the tunnel is up now but will NOT come back after a reboot." \
-      "systemd پیدا نشد: تانل الان بالاست ولی بعد از ریبوت خودکار برنمی‌گردد."
+    warn "systemd not found: the tunnel is up now but will NOT come back after a reboot."
     "$CTL_BIN" up "$NAME"
   fi
   echo
   check_inner "$NAME" 8
   echo
-  say "Now run the same script on the OTHER server and choose the opposite role." \
-    "حالا همین اسکریپت را روی سرور مقابل اجرا کنید و نقش مخالف را انتخاب کنید."
+  say "Now run the same script on the OTHER server and choose the opposite role."
 }
 
 check_inner() { # check_inner name tries
@@ -597,13 +633,12 @@ check_inner() { # check_inner name tries
   conf_read "$n" || return 1
   for ((i = 0; i < tries; i++)); do
     if ping -n -c 1 -W 1 "$C_RGRE" >/dev/null 2>&1; then
-      ok "Tunnel is OK ✅  ($C_RGRE answers)" "تانل برقرار است ✅"
+      ok "Tunnel is UP ($C_RGRE answers)"
       return 0
     fi
     sleep 1
   done
-  warn "Tunnel is NOT OK ❌ - $C_RGRE does not answer yet. If the other server is not configured yet, that is normal." \
-    "تانل هنوز برقرار نیست ❌ - اگر سرور مقابل را هنوز تنظیم نکرده‌اید طبیعی است."
+  warn "Tunnel is DOWN - $C_RGRE does not answer yet. If the other server is not configured yet, that is normal."
   return 1
 }
 
@@ -613,18 +648,18 @@ pick_tunnel() { # sets PICKED to a tunnel name, or "all" when allow_all=1
   names=($(list_tunnels))
   PICKED=""
   if [ ${#names[@]} -eq 0 ]; then
-    warn "No tunnels configured." "هیچ تانلی تنظیم نشده است."
+    warn "No tunnels configured."
     return 1
   fi
   if [ ${#names[@]} -eq 1 ] && [ "$allow_all" = 0 ]; then PICKED=${names[0]}; return 0; fi
-  echo "Tunnels / تانل‌ها:"
+  echo "Tunnels:"
   for n in "${names[@]}"; do echo "  - $n"; done
   [ "$allow_all" = 1 ] && echo "  - all"
   while true; do
     read -r -p "Name > " n || return 1
     if [ "$n" = all ] && [ "$allow_all" = 1 ]; then PICKED=all; return 0; fi
     [ -f "$CONF_DIR/$n.conf" ] && v_name "$n" && { PICKED=$n; return 0; }
-    err "Unknown tunnel." "تانل نامعتبر."
+    err "Unknown tunnel."
   done
 }
 
@@ -636,20 +671,20 @@ status_one() {
   conf_read "$n" || return 1
   echo "Role: $([ "$C_ROLE" = 1 ] && echo Iran || echo Foreign) | local $C_LOCAL -> remote $C_REMOTE | inner $C_LGRE <-> $C_RGRE | mtu $C_MTU | watchdog $([ "$C_WD" = 1 ] && echo on || echo off)"
   if iface_exists "$n"; then
-    ok "Interface $n exists." "اینترفیس $n وجود دارد."
+    ok "Interface $n exists."
     ip -o link show "$n" | sed 's/^/    /'
     cur=$(ip -o tunnel show "$n" 2>/dev/null); [ -n "$cur" ] && echo "    $cur"
   else
-    warn "Interface $n is MISSING." "اینترفیس $n وجود ندارد."
+    warn "Interface $n is MISSING."
   fi
-  if ping -n -c 1 -W 2 "$C_REMOTE" >/dev/null 2>&1; then ok "Remote public IP $C_REMOTE reachable." "آی‌پی پابلیک مقابل در دسترس است."
-  else warn "Remote public IP $C_REMOTE not answering to ping (may just block ICMP)." "آی‌پی پابلیک مقابل به پینگ جواب نمی‌دهد (شاید ICMP بسته است)."; fi
-  if ping -n -c 3 -W 2 "$C_RGRE" >/dev/null 2>&1; then ok "Inner tunnel UP ✅ ($C_RGRE)" "تانل برقرار است ✅"
-  else err "Inner tunnel DOWN ❌ ($C_RGRE)" "تانل قطع است ❌"; fi
+  if ping -n -c 1 -W 2 "$C_REMOTE" >/dev/null 2>&1; then ok "Remote public IP $C_REMOTE reachable."
+  else warn "Remote public IP $C_REMOTE not answering to ping (may just block ICMP)."; fi
+  if ping -n -c 3 -W 2 "$C_RGRE" >/dev/null 2>&1; then ok "Inner tunnel UP ($C_RGRE)"
+  else err "Inner tunnel DOWN ($C_RGRE)"; fi
   if command -v iptables >/dev/null 2>&1; then
     if iptables -w -C INPUT -p gre -s "$C_REMOTE" -j ACCEPT 2>/dev/null && iptables -w -C OUTPUT -p gre -d "$C_REMOTE" -j ACCEPT 2>/dev/null; then
-      ok "Firewall GRE rules present." "قوانین فایروال GRE برقرارند."
-    else warn "Firewall GRE rules missing." "قوانین فایروال GRE وجود ندارند."; fi
+      ok "Firewall GRE rules present."
+    else warn "Firewall GRE rules missing."; fi
   fi
   if have_systemd; then
     echo "Boot service : enabled=$(systemctl is-enabled "gretun@$n.service" 2>/dev/null || echo no)  active=$(systemctl is-active "gretun@$n.service" 2>/dev/null || echo no)"
@@ -660,7 +695,7 @@ status_one() {
 status_all() {
   local n any=0
   for n in $(list_tunnels); do any=1; status_one "$n"; done
-  [ $any = 1 ] || warn "No tunnels configured." "هیچ تانلی تنظیم نشده است."
+  [ $any = 1 ] || warn "No tunnels configured."
   if have_systemd && [ $any = 1 ]; then
     echo
     echo "Recent logs: journalctl -u 'gretun@*' -u gretun-watchdog -n 30"
@@ -671,7 +706,7 @@ status_all() {
 restart_tunnel() {
   local n=$1
   ensure_root
-  [ -x "$CTL_BIN" ] || { err "gretun is not installed." "gretun نصب نشده است."; return 1; }
+  [ -x "$CTL_BIN" ] || { err "gretun is not installed."; return 1; }
   if have_systemd; then systemctl restart "gretun@$n.service"; else "$CTL_BIN" up "$n"; fi || return 1
   check_inner "$n" 8
 }
@@ -698,11 +733,10 @@ remove_tunnel() {
     conf_read "$n" && fw_del "$C_REMOTE"
   fi
   rm -f "$CONF_DIR/$n.conf" "$STATE_DIR/$n.fails"
-  ok "Tunnel $n removed." "تانل $n حذف شد."
+  ok "Tunnel $n removed."
   if [ -z "$(list_tunnels)" ]; then
     cleanup_shared
-    ok "No tunnels left: service, timer, helper, sysctl and module files removed." \
-      "تانلی باقی نمانده: سرویس، تایمر، فایل‌های sysctl و ماژول هم حذف شدند."
+    ok "No tunnels left: service, timer, helper, sysctl and module files removed."
   fi
 }
 
@@ -711,9 +745,8 @@ uninstall_all() {
   ensure_root
   for n in $(list_tunnels); do remove_tunnel "$n"; done
   cleanup_shared
-  ok "gretun fully uninstalled." "gretun به‌طور کامل حذف شد."
-  say "Note: net.ipv4.ip_forward stays enabled until the next reboot (other services may need it)." \
-    "نکته: ip_forward تا ریبوت بعدی روشن می‌ماند (ممکن است سرویس‌های دیگر لازمش داشته باشند)."
+  ok "gretun fully uninstalled."
+  say "Note: net.ipv4.ip_forward stays enabled until the next reboot (other services may need it)."
 }
 
 # ----- menu / CLI ------------------------------------------------------------
@@ -722,24 +755,24 @@ show_menu() {
     clear 2>/dev/null || true
     echo "$C_BOLD==========================================="
     echo "   GRE Tunnel (persistent) v$VERSION"
-    echo "   تانل GRE پایدار (بعد از ریبوت برمی‌گردد)"
+    echo "   Survives reboots, self-heals with a watchdog"
     echo "===========================================$C_OFF"
-    echo "1) Setup tunnel          / راه‌اندازی تانل"
-    echo "2) Status                / وضعیت"
-    echo "3) Restart               / ری‌استارت"
-    echo "4) Remove one tunnel     / حذف یک تانل"
-    echo "5) Full uninstall        / حذف کامل"
-    echo "0) Exit                  / خروج"
+    echo "1) Setup tunnel (add one per remote server)"
+    echo "2) Status"
+    echo "3) Restart"
+    echo "4) Remove one tunnel"
+    echo "5) Full uninstall"
+    echo "0) Exit"
     echo
     read -r -p "Choose [0-5] > " CHOICE || exit 0
     case $CHOICE in
       1) ROLE="" NAME="" LOCAL_PUBLIC_IP="" REMOTE_PUBLIC_IP="" TUN_LOCAL="" TUN_REMOTE="" MTU="" WATCHDOG=""; setup_tunnel; pause ;;
       2) status_all; pause ;;
       3) ensure_root; pick_tunnel 1 && { if [ "$PICKED" = all ]; then for n in $(list_tunnels); do restart_tunnel "$n"; done; else restart_tunnel "$PICKED"; fi; }; pause ;;
-      4) ensure_root; pick_tunnel 0 && ask_yn "Remove tunnel $PICKED?" "تانل $PICKED حذف شود؟" n && remove_tunnel "$PICKED"; pause ;;
-      5) ensure_root; ask_yn "Remove ALL tunnels and everything gretun installed?" "همه تانل‌ها و هر چه gretun نصب کرده حذف شود؟" n && uninstall_all; pause ;;
+      4) ensure_root; pick_tunnel 0 && ask_yn "Remove tunnel $PICKED?" n && remove_tunnel "$PICKED"; pause ;;
+      5) ensure_root; ask_yn "Remove ALL tunnels and everything gretun installed?" n && uninstall_all; pause ;;
       0) exit 0 ;;
-      *) warn "Invalid option" "گزینه نامعتبر"; sleep 1 ;;
+      *) warn "Invalid option"; sleep 1 ;;
     esac
   done
 }
