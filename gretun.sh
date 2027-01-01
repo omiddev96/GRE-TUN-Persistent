@@ -10,7 +10,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # ----- paths (overridable through environment, mainly for testing) -----------
 CONF_DIR="${GRETUN_CONF_DIR:-/etc/gretun}"
@@ -800,6 +800,247 @@ uninstall_all() {
   say "Note: net.ipv4.ip_forward stays enabled until the next reboot (other services may need it)."
 }
 
+# ----- Optional TCP data path via existing GRE -------------------------------
+# Embedded so that bash <(curl ...) works even without a checkout.
+vless_gre() {
+  local name=$1
+  shift
+  conf_read "$name" || return 1
+  command -v python3 >/dev/null 2>&1 || { err "Python 3 is required for this optional command."; return 1; }
+  python3 - "$name" "$C_ROLE" "$C_LGRE" "$C_RGRE" "$@" <<'GRETUN_VLESS_PY'
+import argparse
+import getpass
+import http.cookiejar
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+import uuid
+
+name, role, local_cidr, remote = sys.argv[1:5]
+local = str(ipaddress.IPv4Interface(local_cidr).ip)
+remote = str(ipaddress.IPv4Address(remote))
+parser = argparse.ArgumentParser(prog="gretun.sh vless " + name,
+    description="Generate TLS-protected VLESS/TCP over your configured GRE interface.")
+parser.add_argument("--port", type=int, default=24443)
+parser.add_argument("--sni", help="DNS name covered by the foreign server certificate")
+parser.add_argument("--cert", help="Foreign TLS fullchain PEM file")
+parser.add_argument("--key", help="Foreign TLS private-key PEM file")
+parser.add_argument("--out-dir", default=".", help="Existing directory for private output bundle")
+parser.add_argument("--panel-url", help="Local 3x-ui base URL, including its web base path")
+parser.add_argument("--apply", action="store_true", help="Explicitly create a new inbound through 3x-ui API")
+parser.add_argument("--check", action="store_true", help="Iran: verify TCP and trusted TLS to the foreign GRE IP")
+parser.add_argument("--interactive", action="store_true")
+args = parser.parse_args(sys.argv[5:])
+
+def fail(message):
+    raise SystemExit("ERROR: " + message)
+
+def prompt(label, default=None):
+    if default is not None:
+        label += " [" + str(default) + "]"
+    with open("/dev/tty", "w", encoding="utf-8") as tty:
+        tty.write(label + ": ")
+        tty.flush()
+    with open("/dev/tty", "r", encoding="utf-8") as tty:
+        value = tty.readline().strip()
+    return value or default or ""
+
+if args.interactive:
+    if role == "1":
+        args.check = True
+    args.port = int(prompt("TCP port", args.port))
+    args.sni = prompt("TLS certificate DNS name", args.sni)
+    if not args.check:
+        args.cert = prompt("Existing foreign TLS fullchain PEM path", args.cert)
+        args.key = prompt("Existing foreign TLS private-key PEM path", args.key)
+        args.out_dir = prompt("Existing output directory", args.out_dir)
+        args.apply = prompt("Create a new inbound in existing local 3x-ui? y/N", "n").lower() == "y"
+        if args.apply:
+            args.panel_url = prompt("Panel base URL (include web base path)", "http://127.0.0.1:2053/")
+
+if not 1 <= args.port <= 65535:
+    fail("Port must be 1..65535.")
+if not args.sni or not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", args.sni):
+    fail("Use the actual DNS name of a trusted certificate (not an IP).")
+if role not in ("1", "2") or local == remote:
+    fail("Invalid GRE role or peer address.")
+net = ipaddress.IPv4Interface(local_cidr).network
+if ipaddress.IPv4Address(remote) not in net:
+    fail("The peer does not belong to this GRE subnet.")
+
+if args.check:
+    if role != "1":
+        fail("Run --check on the Iran side.")
+    if args.apply or args.panel_url:
+        fail("--check cannot apply panel settings.")
+    try:
+        # Bind to the GRE source; verify the destination route and certificate.
+        route = subprocess.check_output(["ip", "-j", "-4", "route", "get", remote,
+                                         "from", local], text=True, timeout=5)
+        if json.loads(route)[0].get("dev") != name:
+            fail("Peer route does not use " + name + ".")
+        with socket.create_connection((remote, args.port), timeout=5, source_address=(local, 0)) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=args.sni) as tls:
+                print("OK: TCP + trusted TLS reached %s:%d via %s (%s)" %
+                      (remote, args.port, name, tls.version()))
+        print("This is not a VLESS authentication or Internet egress test.")
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
+        fail("TCP/TLS check failed: " + str(exc))
+    raise SystemExit(0)
+
+if role != "2":
+    fail("Generate the bundle on the foreign server; use --check in Iran.")
+if args.panel_url and not args.apply:
+    fail("--panel-url requires --apply.")
+if args.apply and not args.panel_url:
+    fail("--apply requires --panel-url.")
+if not args.cert or not args.key:
+    fail("Existing valid public TLS certificate and key are required. No insecure TLS fallback.")
+cert = pathlib.Path(args.cert).resolve()
+key = pathlib.Path(args.key).resolve()
+if not cert.is_file() or not key.is_file():
+    fail("TLS certificate or key file does not exist.")
+try:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert), str(key), password="")
+    validity = subprocess.run(["openssl", "x509", "-in", str(cert), "-noout",
+                              "-checkend", "0"], capture_output=True, text=True, timeout=5)
+    checked = subprocess.run(["openssl", "x509", "-in", str(cert), "-noout",
+                              "-checkhost", args.sni], capture_output=True, text=True, timeout=5)
+    if validity.returncode != 0 or checked.returncode != 0 or "does match certificate" not in checked.stdout:
+        fail("TLS certificate is expired or does not match SNI.")
+except (OSError, ssl.SSLError, subprocess.SubprocessError) as exc:
+    fail("TLS certificate/key validation failed: " + str(exc))
+outroot = pathlib.Path(args.out_dir).resolve()
+if not outroot.is_dir():
+    fail("Output directory does not exist.")
+os.umask(0o077)
+ident = str(uuid.uuid4())
+tag = "gre-" + name + "-tcp-" + str(args.port)
+stream = {"network": "tcp", "security": "tls",
+          "tcpSettings": {"header": {"type": "none"}}}
+server_stream = dict(stream, tlsSettings={"certificates": [
+    {"certificateFile": str(cert), "keyFile": str(key)}]})
+client_stream = dict(stream, tlsSettings={"serverName": args.sni, "allowInsecure": False})
+clients = {"clients": [{"id": ident, "email": tag, "enable": True,
+                        "flow": "", "totalGB": 0, "expiryTime": 0, "limitIp": 0}],
+           "decryption": "none", "fallbacks": []}
+sniff = {"enabled": False, "destOverride": [], "routeOnly": False}
+inbound = {"listen": local, "port": args.port, "protocol": "vless",
+           "tag": tag, "settings": clients, "streamSettings": server_stream, "sniffing": sniff}
+# Compatibility with the 3x-ui v2.x API: nested fields use JSON strings.
+panel = {"up": 0, "down": 0, "total": 0, "remark": tag, "enable": True,
+         "expiryTime": 0, "listen": local, "port": args.port, "protocol": "vless",
+         "settings": json.dumps(clients), "streamSettings": json.dumps(server_stream),
+         "sniffing": json.dumps(sniff)}
+outbound = {"tag": tag, "protocol": "vless",
+            "settings": {"vnext": [{"address": local, "port": args.port,
+                                    "users": [{"id": ident, "encryption": "none", "flow": ""}]}]},
+            "streamSettings": client_stream}
+query = urllib.parse.urlencode({"type": "tcp", "security": "tls", "sni": args.sni,
+                                "encryption": "none", "headerType": "none"})
+uri = "vless://%s@%s:%d?%s#%s" % (ident, local, args.port, query, tag)
+bundle = pathlib.Path(tempfile.mkdtemp(prefix=tag + "-", dir=outroot))
+def save(filename, value):
+    with open(bundle / filename, "x", encoding="utf-8") as f:
+        f.write(json.dumps(value, indent=2) + "\n" if not isinstance(value, str) else value + "\n")
+save("3xui-inbound.json", panel)
+save("xray-inbound.json", inbound)
+save("iran-outbound.json", outbound)
+save("iran-vless-uri.txt", uri)
+print("Private bundle: " + str(bundle))
+print("Foreign GRE listen: %s:%d; Iran peer: %s" % (local, args.port, remote))
+print("Import iran-outbound.json or iran-vless-uri.txt in Iran; add only an explicit routing rule for your test inbound.")
+if not args.apply:
+    print("Preview only: nothing installed or changed in 3x-ui.")
+    raise SystemExit(0)
+
+# Deliberately never rewrite existing panel records or routing.
+u = urllib.parse.urlsplit(args.panel_url)
+if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.query or u.fragment:
+    fail("Invalid panel base URL.")
+if u.scheme == "http" and u.hostname not in ("127.0.0.1", "::1", "localhost"):
+    fail("Plain HTTP panel authentication is allowed only on loopback.")
+base = args.panel_url.rstrip("/")
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+jar = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NoRedirect(),
+                                     urllib.request.ProxyHandler({}))
+def request(path, data=None, bearer=None, form=False):
+    headers = {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}
+    if bearer:
+        headers["Authorization"] = "Bearer " + bearer
+    if data is not None:
+        if form:
+            data = urllib.parse.urlencode(data).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            data = json.dumps(data).encode()
+            headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + path, data=data, headers=headers)
+    try:
+        with opener.open(req, timeout=12) as res:
+            obj = json.load(res)
+    except (OSError, ValueError):
+        fail("Panel request failed. Check URL, certificate/login and panel status; do not retry an uncertain create.")
+    if not isinstance(obj, dict) or obj.get("success") is not True:
+        fail("Panel rejected request. Inspect local panel logs; no automatic retry.")
+    return obj.get("obj")
+
+try:
+    # Validate that the selected address is assigned on the exact GRE interface.
+    link = json.loads(subprocess.check_output(
+        ["ip", "-j", "-4", "addr", "show", "dev", name], text=True, timeout=5))
+    if not any(a.get("local") == local for dev in link for a in dev.get("addr_info", [])):
+        fail("Selected address is not assigned on the GRE interface.")
+    # Verify the TCP port is free; the panel list below also checks collisions.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind((local, args.port))
+except (OSError, ValueError, subprocess.SubprocessError):
+    fail("GRE address is not present or TCP port is in use.")
+bearer = getpass.getpass("3x-ui API token (leave empty for username/password): ").strip()
+if not bearer:
+    user = prompt("3x-ui username")
+    pw = getpass.getpass("3x-ui password: ")
+    request("/login", {"username": user, "password": pw}, form=True)
+    del pw
+entries = request("/panel/api/inbounds/list", bearer=bearer)
+if not isinstance(entries, list):
+    fail("Unexpected panel list response.")
+for row in entries:
+    if str(row.get("port")) == str(args.port) or row.get("remark") == tag:
+        fail("Port or remark already exists. Existing inbound was not touched.")
+request("/panel/api/inbounds/add", panel, bearer=bearer)
+rows = request("/panel/api/inbounds/list", bearer=bearer)
+def matches(row):
+    settings = row.get("settings", {})
+    if isinstance(settings, str):
+        settings = json.loads(settings)
+    stream_settings = row.get("streamSettings", {})
+    if isinstance(stream_settings, str):
+        stream_settings = json.loads(stream_settings)
+    return (row.get("remark") == tag and str(row.get("port")) == str(args.port)
+            and row.get("listen") == local and row.get("protocol") == "vless"
+            and stream_settings.get("security") == "tls"
+            and stream_settings.get("network") in ("tcp", "raw")
+            and any(c.get("id") == ident for c in settings.get("clients", [])))
+if not isinstance(rows, list) or not any(matches(row) for row in rows):
+    fail("Create could not be verified. Inspect panel before another attempt; bundle retained.")
+print("OK: new 3x-ui inbound record verified. Check Xray listener and test from Iran.")
+GRETUN_VLESS_PY
+}
+
 # ----- menu / CLI ------------------------------------------------------------
 show_menu() {
   while true; do
@@ -813,15 +1054,17 @@ show_menu() {
     echo "3) Restart"
     echo "4) Remove one tunnel"
     echo "5) Full uninstall"
+    echo "6) VLESS TCP over GRE (generate or check) "
     echo "0) Exit"
     echo
-    read -r -p "Choose [0-5] > " CHOICE || exit 0
+    read -r -p "Choose [0-6] > " CHOICE || exit 0
     case $CHOICE in
       1) ROLE="" NAME="" LOCAL_PUBLIC_IP="" REMOTE_PUBLIC_IP="" TUN_LOCAL="" TUN_REMOTE="" MTU="" WATCHDOG=""; setup_tunnel; pause ;;
       2) status_all; pause ;;
       3) ensure_root; pick_tunnel 1 && { if [ "$PICKED" = all ]; then for n in $(list_tunnels); do restart_tunnel "$n"; done; else restart_tunnel "$PICKED"; fi; }; pause ;;
       4) ensure_root; pick_tunnel 0 && ask_yn "Remove tunnel $PICKED?" n && remove_tunnel "$PICKED"; pause ;;
       5) ensure_root; ask_yn "Remove ALL tunnels and everything gretun installed?" n && uninstall_all; pause ;;
+      6) pick_tunnel 0 && vless_gre "$PICKED" --interactive; pause ;;
       0) exit 0 ;;
       *) warn "Invalid option"; sleep 1 ;;
     esac
@@ -842,6 +1085,8 @@ gretun.sh $VERSION - persistent GRE tunnel
       --mtu N                    default $DEF_MTU
       --no-watchdog              do not enable the watchdog
       --yes                      answer yes to all questions
+  gretun.sh vless NAME --interactive   generate/check VLESS/TCP on configured GRE
+  gretun.sh vless NAME --help          TLS, panel API and TCP check options
   gretun.sh status
   gretun.sh restart [NAME]
   gretun.sh remove NAME
@@ -878,6 +1123,12 @@ main() {
       fi
       if [ "$ROLE" = 1 ]; then : "${TUN_LOCAL:=10.10.10.1}" "${TUN_REMOTE:=10.10.10.2}"; else : "${TUN_LOCAL:=10.10.10.2}" "${TUN_REMOTE:=10.10.10.1}"; fi
       setup_tunnel
+      ;;
+    vless)
+      if [ -z "${1:-}" ] || ! is_valid_name "$1"; then usage; exit 1; fi
+      local name=$1; shift
+      if [ $# -eq 0 ]; then set -- --interactive; fi
+      vless_gre "$name" "$@"
       ;;
     status) status_all ;;
     restart)
